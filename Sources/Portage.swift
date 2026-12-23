@@ -50,6 +50,7 @@ private struct TransferView: View {
     @State private var drives = [Drive]()
     @State private var selected: UInt64?
     @State private var parent = Destination.root
+    @AppStorage("createSubfolder") private var createSubfolder = false
     @State private var folder = defaultFolder()
     @State private var targeted = false
     @State private var scanning = false
@@ -58,11 +59,12 @@ private struct TransferView: View {
     @State private var problem: String?
     @State private var progress: ProgressUpdate?
     @State private var result: URL?
+    @State private var copiedItems = [URL]()
     @State private var resultText = ""
     @State private var refreshID = 0
     @State private var summary = ""
     @State private var sourceError: String?
-    @State private var collision = false
+    @State private var collision: String?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var naming: Bool
@@ -74,19 +76,21 @@ private struct TransferView: View {
     private var panel: Color { Color.primary.opacity(scheme == .dark ? 0.044 : 0.026) }
     private var border: Color { Color.primary.opacity(0.105) }
     private var ready: Bool {
-        !sources.isEmpty && !summary.isEmpty && drive != nil && !scanning && !folder.isEmpty && issue == nil
+        !sources.isEmpty && !summary.isEmpty && drive != nil && !scanning && issue == nil
     }
-    private var issue: String? {
-        if let sourceError { return sourceError }
+    private var newFolder: String? { createSubfolder ? folder : nil }
+    private var outputComponents: [String] { parent.components + (newFolder.map { [$0] } ?? []) }
+    private var folderError: String? {
+        guard let folder = newFolder else { return nil }
         if folder.isEmpty { return "Name the new folder." }
         if (try? Plan.validate(folder)) == nil { return "Use a Windows-compatible folder name." }
-        if collision { return "This folder already exists. Choose another name." }
         return nil
     }
-    private var proposedURL: URL? {
+    private var issue: String? { sourceError ?? folderError ?? collision }
+    private var destinationCheck: DestinationCheck? {
         guard let mount = drive?.mount, !sources.isEmpty, !busy, result == nil,
-              (try? Plan.validate(folder)) != nil else { return nil }
-        return parent.url(on: mount).appendingPathComponent(folder, isDirectory: true)
+              !scanning, folderError == nil, sourceError == nil else { return nil }
+        return DestinationCheck(directory: parent.url(on: mount), names: Plan.names(sources: sources, folder: newFolder))
     }
 
     var body: some View {
@@ -111,13 +115,14 @@ private struct TransferView: View {
         .onReceive(notifications.publisher(for: NSWorkspace.didUnmountNotification)) { _ in refresh() }
         .onChange(of: selected) { _, _ in parent = .root }
         .task(id: sources) { await summarize(sources) }
-        .task(id: proposedURL) {
-            collision = false
-            guard let url = proposedURL else { return }
+        .task(id: destinationCheck) {
+            collision = nil
+            guard let check = destinationCheck else { return }
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled else { return }
-            let exists = await Task.detached { FileManager.default.fileExists(atPath: url.path) }.value
-            if !Task.isCancelled { collision = exists }
+            let worker = Task.detached(priority: .utility) { try check.firstConflict() }
+            let conflict = try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+            if !Task.isCancelled { collision = conflict }
         }
         .alert("Copy to \(pending?.name ?? "drive")?", isPresented: Binding(
             get: { pending != nil }, set: { if !$0 { pending = nil } }
@@ -125,7 +130,7 @@ private struct TransferView: View {
             Button("Cancel", role: .cancel) {}
             Button("Copy") { transfer(to: target) }
         } message: { target in
-            let path = ([target.name] + parent.components + [folder]).joined(separator: "  ›  ")
+            let path = ([target.name] + outputComponents).joined(separator: "  ›  ")
             Text("\(path)\n\nClose open files on the drive. It will briefly disappear from Finder. Keep it connected until verification finishes.")
         }
         .alert("Portage", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
@@ -146,7 +151,8 @@ private struct TransferView: View {
             .popover(isPresented: $help) {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Copying to NTFS").font(.headline)
-                    Text("Choose a folder on your drive with Browse. Portage creates a new folder there and leaves your originals in place.")
+                    Text("Use Browse to choose a destination. Copy items directly into that folder, or select New folder to create a subfolder there.")
+                    Text("If a name already exists, the transfer stops before copying. Portage never replaces files or merges folders.")
                     Text("If macOS asks, allow removable volumes and authorize authopen for the selected drive. Keep it connected while Portage copies and verifies the files.")
                     Text("Only file contents and folders are copied. Links, Mac permissions, tags and resource forks aren’t transferred.")
                     Text("Portage \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")  ·  NTFS-3G 2026.12.17  ·  GPL v2+")
@@ -224,6 +230,10 @@ private struct TransferView: View {
             HStack {
                 Text("Destination").font(.headline)
                 Spacer()
+                Picker("Copy mode", selection: $createSubfolder) {
+                    Text("Copy directly").tag(false)
+                    Text("New folder").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
                 Button(action: refresh) {
                     Image(systemName: "arrow.clockwise").frame(width: 26, height: 26)
                 }.buttonStyle(.plain).foregroundStyle(muted).disabled(scanning)
@@ -277,22 +287,24 @@ private struct TransferView: View {
                     Spacer(minLength: 0)
                     Button("Browse…", action: browse).keyboardShortcut("b").disabled(drive == nil || scanning)
                 }.frame(height: 44)
-                Divider()
-                HStack(spacing: 10) {
-                    Text("New folder").foregroundStyle(muted).frame(width: 74, alignment: .leading)
-                    HStack(spacing: 8) {
-                        Image(systemName: "folder.badge.plus").foregroundStyle(ink)
-                        TextField("Folder name", text: $folder).textFieldStyle(.plain)
-                            .focused($naming).accessibilityLabel("New folder name").help(folder)
-                        if !folder.isEmpty {
-                            Button { folder = ""; naming = true } label: {
-                                Image(systemName: "xmark.circle.fill").frame(width: 24, height: 26)
-                            }.buttonStyle(.plain).foregroundStyle(muted).accessibilityLabel("Clear folder name")
-                        }
-                    }.padding(.leading, 9).padding(.trailing, 3).frame(height: 30)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(naming ? ink : border, lineWidth: naming ? 2 : 1))
-                }.frame(height: 50)
+                if createSubfolder {
+                    Divider()
+                    HStack(spacing: 10) {
+                        Text("Name").foregroundStyle(muted).frame(width: 74, alignment: .leading)
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder.badge.plus").foregroundStyle(ink)
+                            TextField("Folder name", text: $folder).textFieldStyle(.plain)
+                                .focused($naming).accessibilityLabel("New folder name").help(folder)
+                            if !folder.isEmpty {
+                                Button { folder = ""; naming = true } label: {
+                                    Image(systemName: "xmark.circle.fill").frame(width: 24, height: 26)
+                                }.buttonStyle(.plain).foregroundStyle(muted).accessibilityLabel("Clear folder name")
+                            }
+                        }.padding(.leading, 9).padding(.trailing, 3).frame(height: 30)
+                            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(naming ? ink : border, lineWidth: naming ? 2 : 1))
+                    }.frame(height: 50)
+                }
             }
             .padding(.horizontal, 15).background(panel, in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(border))
@@ -337,7 +349,7 @@ private struct TransferView: View {
             Text(step.stage).font(.title2.bold())
             Text(step.name).lineLimit(1).truncationMode(.middle).foregroundStyle(muted).help(step.name)
             Spacer()
-            Label(([drive?.name].compactMap { $0 } + parent.components + [folder]).joined(separator: "  ›  "),
+            Label(([drive?.name].compactMap { $0 } + outputComponents).joined(separator: "  ›  "),
                   systemImage: "externaldrive.fill").lineLimit(1).truncationMode(.middle)
             Text("Keep the drive connected.").foregroundStyle(muted)
         }.frame(maxWidth: .infinity).padding(.bottom, 16)
@@ -353,8 +365,8 @@ private struct TransferView: View {
             Label(location.pathComponents.dropFirst(2).joined(separator: "  ›  "), systemImage: "folder.fill")
                 .lineLimit(2).truncationMode(.middle).padding(.vertical, 12).help(location.path)
             HStack {
-                Button("New Transfer") { result = nil }.keyboardShortcut("n")
-                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([location]) }
+                Button("New Transfer") { result = nil; copiedItems = [] }.keyboardShortcut("n")
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(copiedItems) }
                     .buttonStyle(.borderedProminent).tint(accent).keyboardShortcut(.defaultAction)
             }.controlSize(.large)
             Spacer()
@@ -365,7 +377,9 @@ private struct TransferView: View {
         guard let target = drive, let mount = target.mount else { return }
         let panel = NSOpenPanel()
         panel.title = "Choose a folder on \(target.name)"
-        panel.message = "Choose where to create “\(folder.isEmpty ? "New folder" : folder)” on \(target.name)."
+        panel.message = createSubfolder
+            ? "Choose where to create “\(folder.isEmpty ? "New folder" : folder)” on \(target.name)."
+            : "Choose a folder on \(target.name) for your items."
         let validator = FolderPickerDelegate(mount: mount)
         panel.delegate = validator
         panel.prompt = "Choose"
@@ -392,7 +406,7 @@ private struct TransferView: View {
         sourceError = nil
         guard !selection.isEmpty else { return }
         let worker = Task.detached(priority: .utility) {
-            let plan = try Plan(sources: selection, folder: "Preview")
+            let plan = try Plan(sources: selection, folder: nil)
             return (files: plan.files, bytes: plan.bytes)
         }
         do {
@@ -436,7 +450,8 @@ private struct TransferView: View {
     }
 
     private func transfer(to target: Drive) {
-        let urls = sources, name = folder, destination = parent
+        guard target.id == selected else { problem = "The drive changed. Choose a destination again."; return }
+        let urls = sources, name = newFolder, destination = parent
         progress = .init(stage: "Preparing files")
         AppDelegate.transferring = true
         let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled],
@@ -456,6 +471,10 @@ private struct TransferView: View {
                 do {
                     let (location, count) = try outcome.get()
                     result = location
+                    copiedItems = name == nil ? urls.map {
+                        location.appendingPathComponent($0.lastPathComponent.precomposedStringWithCanonicalMapping,
+                                                        isDirectory: $0.hasDirectoryPath)
+                    } : [location]
                     resultText = count == 0 ? "Folders copied" : "\(count) \(count == 1 ? "file" : "files") verified"
                     sources.removeAll()
                     folder = defaultFolder()
