@@ -1,0 +1,109 @@
+import Foundation
+import CryptoKit
+
+func expectFailure(_ detail: String, _ operation: () throws -> Void) {
+    do {
+        try operation()
+        fatalError("Expected failure: \(detail)")
+    } catch {
+        precondition(error.localizedDescription.contains(detail), error.localizedDescription)
+    }
+}
+
+private func testDiskClassification() {
+    let child: [String: Any] = ["DeviceIdentifier": "disk8s2", "ParentWholeDisk": "disk8",
+                                "Internal": false, "WholeDisk": false]
+    let parent: [String: Any] = ["DeviceIdentifier": "disk8", "VirtualOrPhysical": "Physical",
+                                 "Internal": false, "WholeDisk": true]
+    precondition(Drive.isExternalPhysical(child) { $0 == "disk8" ? parent : [:] })
+    precondition(Drive.isExternalPhysical(parent) { _ in fatalError("Unexpected parent lookup") })
+    for (key, value) in ["VirtualOrPhysical": "Virtual", "Internal": true,
+                         "WholeDisk": false, "DeviceIdentifier": "disk9"] as [String: Any] {
+        var invalid = parent
+        invalid[key] = value
+        precondition(!Drive.isExternalPhysical(child) { _ in invalid })
+    }
+    precondition(!Drive.isExternalPhysical(child) { _ in [:] })
+    var virtual = child
+    virtual["VirtualOrPhysical"] = "Virtual"
+    precondition(!Drive.isExternalPhysical(virtual) { _ in parent })
+    print("Passed external partition, whole disk and excluded device checks.")
+}
+
+@main struct Images {
+    static func main() throws {
+        testDiskClassification()
+        let base = URL(fileURLWithPath: CommandLine.arguments[1])
+        let image = base.appendingPathComponent("disk.img")
+        let fd = open(image.path, O_RDWR | O_NOFOLLOW)
+        guard fd >= 0 else { fatalError("Missing fixture") }
+        defer { close(fd) }
+        let initial = UInt16(CommandLine.arguments[2])!
+        func assertFlags(_ expected: UInt16) {
+            let handle = volume_open(fd, 0)!
+            precondition(volume_flags(handle) == expected)
+            precondition(volume_close(handle) == 0)
+        }
+        assertFlags(initial)
+        let tree = base.appendingPathComponent("Tree")
+        let leaf = tree.appendingPathComponent("Nested")
+        let link = base.appendingPathComponent("link")
+        let file = leaf.appendingPathComponent("résumé 🎒.txt")
+        let fm = FileManager.default
+        try fm.createDirectory(at: leaf.appendingPathComponent("Empty"), withIntermediateDirectories: true)
+        try Data("Hello from Portage".utf8).write(to: file)
+        try Data().write(to: tree.appendingPathComponent("zero"))
+        try Data((0..<(5 * 1024 * 1024 + 17)).map { UInt8(truncatingIfNeeded: $0) })
+            .write(to: tree.appendingPathComponent("multi.bin"))
+        for i in 0..<240 {
+            try Data("sample \(i)".utf8).write(to: leaf.appendingPathComponent("item-\(i).txt"))
+        }
+        try fm.createSymbolicLink(at: link, withDestinationURL: tree)
+        for bad in ["../escape", ":", "a|b", ".", "con.txt", "AUX", "lpt2", "trail ", "trail.", ""] {
+            expectFailure("Windows-compatible") { try Plan.validate(bad) }
+        }
+        expectFailure("special file") { _ = try Plan(sources: [link], folder: "Copy") }
+        expectFailure("share a destination") { _ = try Plan(sources: [file, file], folder: "Copy") }
+        expectFailure("destination drive") { _ = try Plan(sources: [file], folder: "Copy", excluding: tree) }
+
+        let plan = try Plan(sources: [tree], folder: "First Copy")
+        precondition(plan.files == 243)
+        var stages = [String]()
+        try Engine.copy(plan, to: fd) { stages.append($0.stage) }
+        precondition(stages.contains("Copying") && stages.contains("Verifying") && stages.last == "Verified")
+        func fingerprint() throws -> SHA256.Digest { try SHA256.hash(data: Data(contentsOf: image)) }
+        func unchanged(_ detail: String, _ operation: () throws -> Void) throws {
+            let before = try fingerprint()
+            expectFailure(detail, operation)
+            let after = try fingerprint()
+            precondition(before == after, "Rejected operation changed disk")
+        }
+        try unchanged("already exists") {
+            try Engine.copy(Plan(sources: [file], folder: "first COPY"), to: fd) { _ in }
+        }
+        let huge = base.appendingPathComponent("huge")
+        try Data().write(to: huge)
+        guard truncate(huge.path, 200 * 1024 * 1024) == 0 else { fatalError("truncate") }
+        try unchanged("free space") {
+            try Engine.copy(Plan(sources: [huge], folder: "Too big"), to: fd) { _ in }
+        }
+        let changed = try Plan(sources: [file], folder: "Changed")
+        try Data("Changed".utf8).write(to: file)
+        expectFailure("changed") { try Engine.copy(changed, to: fd) { _ in } }
+        let second = try Plan(sources: [file], folder: "Second")
+        try Engine.copy(second, to: fd) { _ in }
+        // Simulate a dirty volume, then restore only this disposable image.
+        assertFlags(initial)
+        let v = volume_open(fd, 1)!
+        precondition(volume_mark(v, 1) == 0 && volume_close(v) == 0)
+        assertFlags(initial | 1)
+        try unchanged("dirty") {
+            try Engine.copy(Plan(sources: [file], folder: "Dirty"), to: fd) { _ in }
+        }
+        let cleanup = volume_open(fd, 1)!
+        precondition(volume_mark(cleanup, 0) == 0 && volume_close(cleanup) == 0)
+        assertFlags(initial)
+        print(String(format: "Verified flags 0x%04X survive writes and dirty-bit changes.", Int(initial)))
+        print("Passed content, validation, interrupted source, duplicate, space and dirty-volume tests.")
+    }
+}

@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+tools=.build/ntfs/ntfsprogs
+for sector in 512 4096; do
+    temp=$(mktemp -d "$PWD/.build/test.XXXXXXXX")
+    image="$temp/disk.img"
+    mkfile -n 64m "$image"
+    "$tools/mkntfs" -FQ -s "$sector" -L Sample "$image" > "$temp/format.log" 2>&1
+    .build/Images "$temp" 0
+    "$tools/ntfscat" "$image" "/First Copy/Tree/multi.bin" | cmp - "$temp/Tree/multi.bin"
+    "$tools/ntfscat" "$image" "/First Copy/Tree/Nested/item-210.txt" | grep -q 'sample 210'
+    "$tools/ntfsfix" -n "$image"
+    echo "Independent reads and NTFS checks passed for $sector-byte sectors."
+    second=$(mktemp -d "$PWD/.build/test.XXXXXXXX")
+    flagged="$second/disk.img"
+    mkfile -n 64m "$flagged"
+    "$tools/mkntfs" -FQ -s "$sector" -L Sample "$flagged" > "$second/format.log" 2>&1
+    .build/Flags "$flagged"
+    .build/Images "$second" 128
+    "$tools/ntfscat" "$flagged" "/First Copy/Tree/multi.bin" | cmp - "$second/Tree/multi.bin"
+    "$tools/ntfsfix" -n "$flagged"
+    rm -rf -- "$temp" "$second"
+done
