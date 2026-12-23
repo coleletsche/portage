@@ -90,7 +90,7 @@ private struct TransferView: View {
                             Text(progress.stage).fontWeight(.medium)
                             Text(progress.name).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                             Spacer()
-                            if let fraction = progress.fraction { Text(fraction, format: .percent).monospacedDigit() }
+                            if let percent = progress.percentText() { Text(percent).monospacedDigit() }
                         }
                         ProgressView(value: progress.fraction).progressViewStyle(.linear)
                         Text("Keep the drive connected.").font(.caption).foregroundStyle(.secondary)

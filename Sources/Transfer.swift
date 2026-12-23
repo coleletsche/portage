@@ -87,6 +87,13 @@ struct ProgressUpdate {
     let stage: String
     var name = ""
     var fraction: Double? = nil
+
+    func percentText(locale: Locale = .current) -> String? {
+        guard let fraction else { return nil }
+        // Do not display 100.00% until verification has finished.
+        let value = fraction < 1 ? min(fraction, 0.9999) : 1
+        return value.formatted(.percent.precision(.fractionLength(2)).locale(locale))
+    }
 }
 
 enum Engine {

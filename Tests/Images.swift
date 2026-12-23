@@ -33,6 +33,11 @@ private func testDiskClassification() {
 @main struct Images {
     static func main() throws {
         testDiskClassification()
+        for (fraction, expected) in [(0.0, "0.00%"), (0.5, "50.00%"), (0.12341, "12.34%"),
+                                     (0.999999, "99.99%"), (1.0, "100.00%")] {
+            let step = ProgressUpdate(stage: "Testing", fraction: fraction)
+            precondition(step.percentText(locale: Locale(identifier: "en_US")) == expected)
+        }
         let base = URL(fileURLWithPath: CommandLine.arguments[1])
         let image = base.appendingPathComponent("disk.img")
         let fd = open(image.path, O_RDWR | O_NOFOLLOW)
