@@ -1,0 +1,14 @@
+--- a/libntfs-3g/volume.c
++++ b/libntfs-3g/volume.c
+@@ -1791,7 +1791,10 @@
+ 		goto err_out;
+ 	}
+ 	/* Set the volume flags. */
+-	vol->flags = c->flags = flags & VOLUME_FLAGS_MASK;
++	/* Portage modification, 2026-12-23. Also support the Windows 8.3
++	 * short-name setting so a dirty-bit update can round-trip it. */
++	vol->flags = c->flags = flags &
++			(VOLUME_FLAGS_MASK | const_cpu_to_le16(0x0080));
+ 	/* Write them to disk. */
+ 	ntfs_inode_mark_dirty(vol->vol_ni);
+ 	if (ntfs_inode_sync(vol->vol_ni))
