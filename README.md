@@ -4,12 +4,12 @@ A small, self-contained Mac app for copying files to an external NTFS drive. The
 
 ## First transfer
 
-1. Back up the drive. Start with a spare NTFS drive and a few files you can replace. The app writes directly to NTFS. Write tests have been performed on disposable images only.
+1. Back up the drive. Start with a spare NTFS drive and a few files you can replace. The app writes directly to NTFS. Automated write tests use disposable images.
 2. Connect the drive and wait for it to appear in Finder. Close any files open on that volume.
 3. Open **Portage.app**. Drop files and folders onto the window or click **Choose Files…**.
-4. Check the drive name and device ID under **Destination**. Accept the dated folder name or enter a new name. Portage creates this folder at the root of the drive. Existing folders are never merged or replaced.
+4. Check the drive under **Destination**. Click **Browse…** (⌘B) to choose an existing folder on that drive, or leave **Save in** at **Top level**. The reset arrow returns to the top level. Changing drives resets the location. Enter a unique **New folder** name. For example, selecting `Photos › Trips` and naming the new folder `Florida 2005` creates `Photos/Trips/Florida 2005`. Existing folders are never merged or replaced.
 5. Click **Copy to Drive**, confirm the destination, and allow Portage to access removable volumes if prompted. macOS may also ask you to authorize its built-in authopen utility for the selected volume. The volume disappears from Finder temporarily. Keep it connected until the app finishes.
-6. Use **Show in Finder** to inspect the result. Eject the drive in Finder before unplugging it. Keep the originals until you’ve checked the files on the receiving computer.
+6. The percentage includes both copying and verification. Use **Show in Finder** to inspect the new folder or **New Transfer** (⌘N) to copy more files. Eject the drive in Finder before unplugging it. Keep the originals until you’ve checked the files on the receiving computer.
 
 Portage provides write access through its own copy window. Finder returns to read-only access after each transfer. Copying and verifying both take time, especially with large files.
 
@@ -25,7 +25,7 @@ Portage provides write access through its own copy window. Finder returns to rea
 
 The SwiftUI app enumerates external physical disks using diskutil and matches the selected volume against its I/O Registry ID before writing. It unmounts one volume and keeps a single open block device descriptor throughout. If direct access requires authorization, Portage launches the [macOS authopen utility](https://keith.github.io/xcode-man-pages/authopen.1.html) as a direct child. It requests read/write access to just the selected device without creating or truncating anything. Portage receives the descriptor over a private socket pair, verifies the device number and access mode, and rechecks the volume identity before writing. The app does not collect or save passwords.
 
-The bundled NTFS-3G library checks the volume, free space and destination. Portage checks the dirty bit before opening for writes, marks the write in progress, flushes and closes the filesystem, then clears its own marker after a successful close. It reopens the volume through the library in read-only mode, checks every item, and compares SHA-256 digests of file contents. Verification checks what the filesystem reads back, including any operating system or device caches. It cannot guarantee durability after a hardware failure. The descriptor closes before diskutil remounts the volume read-only.
+Portage validates the selected path while mounted, then checks the existing directories again from NTFS metadata. Missing parents, links, junctions, encrypted directories and protected system paths are rejected. The bundled NTFS-3G library checks the volume, free space and destination. Portage checks the dirty bit before opening for writes, marks the write in progress, flushes and closes the filesystem, then clears its own marker after a successful close. It reopens the volume through the library in read-only mode, checks every item, and compares SHA-256 digests of file contents. Verification checks what the filesystem reads back, including any operating system or device caches. It cannot guarantee durability after a hardware failure. The descriptor closes before diskutil remounts the volume read-only.
 
 ## Build and tests
 
@@ -33,7 +33,7 @@ Run `make` in this directory with Xcode installed to produce `Portage.app`. The 
 
 Run `make test` for disposable image tests using both 512-byte and 4096-byte sectors, each with and without the short-name flag. The tests reopen the volume to check that dirty-marker updates and file transfers preserve the flag. They exercise multi-chunk copies, nested and empty folders, Unicode, zero-length files, directory index growth, changed inputs, duplicates, insufficient space and dirty volumes. The tests also read the output with ntfscat and run ntfsfix in no-action mode.
 
-The optional `make device-test DEVICE=diskN MOUNT="/Volumes/Test"` is for a disposable, mounted, writable NTFS disk image only. Substitute its actual device identifier and mount point. The test build rejects physical disks. It unmounts the image, exercises the real authopen authorization path even if the image can be opened directly, copies an archive, verifies it, remounts read-only and compares the file through macOS. The test never writes to physical disks.
+The optional `make device-test DEVICE=diskN MOUNT="/Volumes/Test"` is for a disposable, mounted, writable NTFS disk image only. Substitute its actual device identifier and mount point. The test build rejects physical disks. It copies an archive into a new folder, then selects that folder and makes a second, nested transfer. It verifies the returned Finder path and reads the result through macOS. The test exercises authopen by default. Add `DIRECT=1` for an image already accessible to your account. The test never writes to physical disks.
 
 ## License
 
