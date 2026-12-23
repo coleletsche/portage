@@ -134,7 +134,8 @@ static ntfs_inode *destination_directory(ntfs_volume *vol, const char *path) {
     return NULL;
 }
 
-int volume_check(TransferVolume *v, const char *parent, const char *folder, int64_t bytes, int64_t items) {
+int volume_check(TransferVolume *v, const char *parent, int64_t bytes, int64_t items) {
+    if (v->writing || v->parent) return fail(EINVAL);
     ntfs_volume *vol = v->disk;
     if (vol->flags & ~SHORT_NAMES_DISABLED) return fail(EBUSY);
     if (vol->major_ver != 3) return fail(ENOTSUP);
@@ -144,13 +145,17 @@ int volume_check(TransferVolume *v, const char *parent, const char *folder, int6
     int64_t free_bytes = vol->free_clusters * (int64_t)vol->cluster_size;
     if (free_bytes - bytes < items * (vol->cluster_size + 4096LL) + (4LL << 20))
         return fail(ENOSPC);
-    ntfs_inode *target = destination_directory(vol, parent);
-    if (!target) return -1;
+    // Keep this directory open for the whole batch. volume_close releases it.
+    v->parent = destination_directory(vol, parent);
+    return v->parent ? 0 : -1;
+}
+
+int volume_check_name(TransferVolume *v, const char *name) {
+    if (v->writing || !v->parent) return fail(EINVAL);
     ntfschar *unicode = NULL;
-    int length = unused_name(target, folder, &unicode);
+    int length = unused_name(v->parent, name, &unicode);
     int error = errno;
     free(unicode);
-    if (ntfs_inode_close(target)) return -1;
     return length > 0 ? 0 : fail(error);
 }
 

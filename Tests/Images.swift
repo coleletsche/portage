@@ -100,6 +100,28 @@ private func testDiskClassification() {
         precondition(nested.entries[0].path == "/First Copy/Tree/Nested/Travel 2026")
         try Engine.copy(nested, to: fd) { _ in }
         try unchanged("already exists") { try Engine.copy(nested, to: fd) { _ in } }
+        let album = base.appendingPathComponent("Album")
+        try fm.createDirectory(at: album, withIntermediateDirectories: false)
+        try Data("photo".utf8).write(to: album.appendingPathComponent("photo.txt"))
+        let binary = tree.appendingPathComponent("multi.bin")
+        let duplicate = base.appendingPathComponent("ITEM-210.TXT")
+        try Data("replacement".utf8).write(to: duplicate)
+        for conflict in [file, duplicate, leaf.appendingPathComponent("Empty")] {
+            try unchanged("“\(conflict.lastPathComponent)” already exists") {
+                let batch = try Plan(sources: [binary, album, conflict], folder: nil, destination: subfolder)
+                try Engine.copy(batch, to: fd) { _ in }
+            }
+        }
+        let direct = try Plan(sources: [binary, album], folder: nil, destination: subfolder)
+        precondition(direct.entries.map(\.path) == ["multi.bin", "Album", "Album/photo.txt"].map { subfolder.path + "/" + $0 })
+        precondition(direct.outputURL(on: base) == subfolder.url(on: base))
+        try Engine.copy(direct, to: fd) { _ in }
+        let top = try Plan(sources: [file], folder: nil)
+        precondition(top.outputURL(on: base) == base)
+        try Engine.copy(top, to: fd) { _ in }
+        try unchanged("already exists") { try Engine.copy(top, to: fd) { _ in } }
+        expectFailure("Windows-compatible") { _ = try Plan(sources: [file], folder: "") }
+        print("Passed direct file, folder, top level and late collision checks.")
         for invalid in [["Missing"], ["First Copy", "Tree", "zero"]] {
             try unchanged("destination") {
                 try Engine.copy(Plan(sources: [file], folder: "Stop", destination: Destination(invalid)), to: fd) { _ in }

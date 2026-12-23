@@ -22,7 +22,17 @@ struct Plan {
     private(set) var bytes: Int64 = 0
     private(set) var files = 0
     let destination: Destination
-    var folder: String { entries[0].name }
+    let folder: String?
+    let topLevelNames: [String]
+
+    static func names(sources: [URL], folder: String?) -> [String] {
+        (folder.map { [$0] } ?? sources.map(\.lastPathComponent)).map { $0.precomposedStringWithCanonicalMapping }
+    }
+
+    func outputURL(on mount: URL) -> URL {
+        let parent = destination.url(on: mount)
+        return folder.map { parent.appendingPathComponent($0, isDirectory: true) } ?? parent
+    }
 
     static func validate(_ name: String) throws {
         let forbidden = CharacterSet(charactersIn: "<>:\"/\\|?*").union(.controlCharacters)
@@ -35,15 +45,21 @@ struct Plan {
         }
     }
 
-    init(sources: [URL], folder: String, destination: Destination = .root, excluding mount: URL? = nil) throws {
+    // nil copies the selected items directly. An empty name is still invalid.
+    init(sources: [URL], folder: String?, destination: Destination = .root, excluding mount: URL? = nil) throws {
         self.destination = destination
-        let name = folder.precomposedStringWithCanonicalMapping
-        try Self.validate(name)
+        self.folder = folder?.precomposedStringWithCanonicalMapping
+        topLevelNames = Self.names(sources: sources, folder: folder)
         guard !sources.isEmpty else { throw Problem("Add files or folders first.") }
-        let root = Entry(source: nil, parent: destination.path, name: name, size: 0, modified: nil)
-        guard root.path.utf16.count < 32000 else { throw Problem("Destination path is too long.") }
-        entries.append(root)
-        try append(sources, to: root.path, excluding: mount?.resolvingSymlinksInPath().path)
+        var parent = destination.path
+        if let name = self.folder {
+            try Self.validate(name)
+            let root = Entry(source: nil, parent: parent, name: name, size: 0, modified: nil)
+            guard root.path.utf16.count < 32000 else { throw Problem("Destination path is too long.") }
+            entries.append(root)
+            parent = root.path
+        }
+        try append(sources, to: parent, excluding: mount?.resolvingSymlinksInPath().path)
     }
 
     private mutating func append(_ urls: [URL], to parent: String, excluding mount: String?) throws {
@@ -116,13 +132,11 @@ enum Engine {
     static func copy(_ plan: Plan, to fd: Int32, report: Report) throws {
         report(.init(stage: "Checking NTFS"))
         try withVolume(fd, writing: false) { v in
-            guard volume_check(v, plan.destination.path, plan.folder, plan.bytes, Int64(plan.entries.count)) == 0 else {
+            guard volume_check(v, plan.destination.path, plan.bytes, Int64(plan.entries.count)) == 0 else {
                 switch errno {
                 case ENOTDIR, ENOENT, ELOOP, EACCES:
                     throw Problem("The destination is missing or protected. Choose a regular folder on the drive.")
-                case EEXIST: throw Problem("“\(plan.folder)” already exists. Choose a new folder name.")
                 case ENOSPC: throw Problem("There isn’t enough free space for these files and NTFS metadata.")
-                case EINVAL: throw Problem("Choose a Windows-compatible destination folder name.")
                 case EBUSY:
                     let flags = volume_flags(v)
                     if flags & 1 != 0 {
@@ -132,6 +146,15 @@ enum Engine {
                 case ENOTSUP: throw Problem("Portage supports NTFS version 3.x only.")
                 case EPERM: throw Problem("Portage could not rule out Windows hibernation. Shut Windows down fully before copying.")
                 default: throw Problem("Could not check NTFS free space or the destination folder (\(String(cString: strerror(errno)))).")
+                }
+            }
+            // Only these names enter an existing directory. All children are
+            // created inside brand-new directories, never merged.
+            for name in plan.topLevelNames where volume_check_name(v, name) != 0 {
+                switch errno {
+                case EEXIST: throw Problem(DestinationCheck.conflict(name))
+                case EINVAL: throw Problem("Choose a Windows-compatible name for “\(name)”.")
+                default: throw Problem("Could not check “\(name)” on the drive (\(String(cString: strerror(errno)))).")
                 }
             }
         }
@@ -160,7 +183,7 @@ enum Engine {
                         guard attrs[.type] as? FileAttributeType == .typeRegular,
                               attrs[.modificationDate] as? Date == item.modified,
                               (attrs[.size] as? NSNumber)?.int64Value == item.size else {
-                            throw Problem("“\(item.name)” changed. Try again with a new folder.")
+                            throw Problem("“\(item.name)” changed. Wait for edits to finish and try again.")
                         }
                         let file = open(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
                         guard file >= 0 else { throw Problem("Cannot open “\(item.name)” for reading.") }
@@ -219,7 +242,7 @@ enum Engine {
         try withVolume(fd, writing: true) { v in
             guard volume_mark(v, 0) == 0 else { throw Problem("Cannot mark NTFS clean. Check the drive in Windows.") }
         }
-        if let inputError { throw Problem("\(inputError.localizedDescription) The new folder may contain partial copies.") }
+        if let inputError { throw Problem("\(inputError.localizedDescription) The destination may contain partial copies.") }
         try withVolume(fd, writing: false) { try pass($0, writing: false) }
         report(.init(stage: "Verified", fraction: 1))
     }

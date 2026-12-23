@@ -1,6 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
 
+struct DestinationCheck: Equatable {
+    let directory: URL
+    let names: [String]
+
+    func firstConflict() throws -> String? {
+        for name in names {
+            try Task.checkCancellation()
+            var info = stat()
+            if lstat(directory.appendingPathComponent(name, isDirectory: false).path, &info) == 0 {
+                return Self.conflict(name)
+            }
+        }
+        return nil
+    }
+
+    static func conflict(_ name: String) -> String {
+        "“\(name)” already exists. Rename it or choose another destination."
+    }
+}
+
 /// Only volume-relative components survive the unmount. Never pass a macOS
 /// filesystem path to the NTFS writer.
 struct Destination: Equatable {

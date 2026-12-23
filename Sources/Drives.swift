@@ -160,9 +160,8 @@ struct Drive: Identifiable {
         }
         closedir(directory)
         try plan.destination.validate(on: mount)
-        let parent = plan.destination.url(on: mount)
-        guard !FileManager.default.fileExists(atPath: parent.appendingPathComponent(plan.folder).path)
-        else { throw Problem("“\(plan.folder)” already exists. Choose a new folder name.") }
+        let check = DestinationCheck(directory: plan.destination.url(on: mount), names: plan.topLevelNames)
+        if let conflict = try check.firstConflict() { throw Problem(conflict) }
         report(.init(stage: "Unmounting \(name)"))
         do { _ = try run("/usr/sbin/diskutil", ["unmount", device]) }
         catch { throw Problem("Close any open files on \(name) and try again. \(error.localizedDescription)") }
@@ -184,6 +183,6 @@ struct Drive: Identifiable {
             throw Problem("\(status) Could not remount \(name). Check it in Disk Utility. \(error.localizedDescription)")
         }
         try result.get()
-        return plan.destination.url(on: restored).appendingPathComponent(plan.folder, isDirectory: true)
+        return plan.outputURL(on: restored)
     }
 }

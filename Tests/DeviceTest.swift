@@ -26,6 +26,22 @@ import Foundation
             let copy = try Data(contentsOf: url.appendingPathComponent(archive.lastPathComponent))
             let original = try Data(contentsOf: archive)
             precondition(copy == original)
+            let readme = URL(fileURLWithPath: "README.md")
+            let blocked = try Plan(sources: [readme, archive], folder: nil, destination: selected)
+            do {
+                _ = try current.transfer(blocked) { _ in fatalError("Conflict should stop before unmount") }
+                fatalError("Duplicate accepted")
+            } catch where error.localizedDescription.contains("already exists") {
+                print("Rejected duplicate while mounted.")
+            }
+            let direct = try Plan(sources: [readme], folder: nil, destination: selected)
+            let location = try current.transfer(direct) { print($0.stage) }
+            precondition(location.path.hasSuffix("/" + name))
+            let directCopy = try Data(contentsOf: location.appendingPathComponent(readme.lastPathComponent))
+            let existing = try Data(contentsOf: location.appendingPathComponent(archive.lastPathComponent))
+            let source = try Data(contentsOf: readme)
+            precondition(directCopy == source && existing == original)
+            print("Verified direct copy and existing file in", location.path)
             print("Read-back through macOS passed.")
         } catch {
             print(error.localizedDescription)
