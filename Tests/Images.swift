@@ -66,6 +66,15 @@ private func testDiskClassification() {
         expectFailure("share a destination") { _ = try Plan(sources: [file, file], folder: "Copy") }
         expectFailure("destination drive") { _ = try Plan(sources: [file], folder: "Copy", excluding: tree) }
 
+        let picked = try Destination(selecting: leaf, on: tree)
+        precondition(picked.path == "/Nested")
+        let root = try Destination(selecting: tree, on: tree)
+        precondition(root == .root)
+        expectFailure("Choose a folder on") { _ = try Destination(selecting: base, on: tree) }
+        expectFailure("Links") { _ = try Destination(selecting: link, on: base) }
+        expectFailure("Windows-compatible") { _ = try Destination([".."]) }
+        expectFailure("system folders") { _ = try Destination(["$RECYCLE.BIN"]) }
+
         let plan = try Plan(sources: [tree], folder: "First Copy")
         precondition(plan.files == 243)
         var stages = [String]()
@@ -81,6 +90,17 @@ private func testDiskClassification() {
         try unchanged("already exists") {
             try Engine.copy(Plan(sources: [file], folder: "first COPY"), to: fd) { _ in }
         }
+        let subfolder = try Destination(["First Copy", "Tree", "Nested"])
+        let nested = try Plan(sources: [file], folder: "Travel 2026", destination: subfolder)
+        precondition(nested.entries[0].path == "/First Copy/Tree/Nested/Travel 2026")
+        try Engine.copy(nested, to: fd) { _ in }
+        try unchanged("already exists") { try Engine.copy(nested, to: fd) { _ in } }
+        for invalid in [["Missing"], ["First Copy", "Tree", "zero"]] {
+            try unchanged("destination") {
+                try Engine.copy(Plan(sources: [file], folder: "Stop", destination: Destination(invalid)), to: fd) { _ in }
+            }
+        }
+        print("Passed nested folder, selection boundary and unchanged-disk checks.")
         let huge = base.appendingPathComponent("huge")
         try Data().write(to: huge)
         guard truncate(huge.path, 200 * 1024 * 1024) == 0 else { fatalError("truncate") }

@@ -21,6 +21,7 @@ struct Plan {
     private(set) var entries = [Entry]()
     private(set) var bytes: Int64 = 0
     private(set) var files = 0
+    let destination: Destination
     var folder: String { entries[0].name }
 
     static func validate(_ name: String) throws {
@@ -34,11 +35,13 @@ struct Plan {
         }
     }
 
-    init(sources: [URL], folder: String, excluding mount: URL? = nil) throws {
+    init(sources: [URL], folder: String, destination: Destination = .root, excluding mount: URL? = nil) throws {
+        self.destination = destination
         let name = folder.precomposedStringWithCanonicalMapping
         try Self.validate(name)
         guard !sources.isEmpty else { throw Problem("Add files or folders first.") }
-        let root = Entry(source: nil, parent: "/", name: name, size: 0, modified: nil)
+        let root = Entry(source: nil, parent: destination.path, name: name, size: 0, modified: nil)
+        guard root.path.utf16.count < 32000 else { throw Problem("Destination path is too long.") }
         entries.append(root)
         try append(sources, to: root.path, excluding: mount?.resolvingSymlinksInPath().path)
     }
@@ -105,8 +108,10 @@ enum Engine {
     static func copy(_ plan: Plan, to fd: Int32, report: Report) throws {
         report(.init(stage: "Checking NTFS"))
         try withVolume(fd, writing: false) { v in
-            guard volume_check(v, plan.folder, plan.bytes, Int64(plan.entries.count)) == 0 else {
+            guard volume_check(v, plan.destination.path, plan.folder, plan.bytes, Int64(plan.entries.count)) == 0 else {
                 switch errno {
+                case ENOTDIR, ENOENT, ELOOP, EACCES:
+                    throw Problem("The destination is missing or protected. Choose a regular folder on the drive.")
                 case EEXIST: throw Problem("“\(plan.folder)” already exists. Choose a new folder name.")
                 case ENOSPC: throw Problem("There isn’t enough free space for these files and NTFS metadata.")
                 case EINVAL: throw Problem("Choose a Windows-compatible destination folder name.")

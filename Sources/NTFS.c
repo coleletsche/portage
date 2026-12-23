@@ -97,7 +97,44 @@ uint16_t volume_flags(const TransferVolume *v) {
     return le16_to_cpu(v->disk->flags);
 }
 
-int volume_check(TransferVolume *v, const char *folder, int64_t bytes, int64_t items) {
+// Recheck every existing component with the device locked. Do not cross
+// junctions or follow a missing folder back to the root.
+static ntfs_inode *destination_directory(ntfs_volume *vol, const char *path) {
+    if (!path || *path != '/') { errno = ENOTDIR; return NULL; }
+    ntfs_inode *dir = ntfs_inode_open(vol, FILE_root);
+    if (!dir || !path[1]) return dir;
+    char *copy = strdup(path + 1);
+    char *cursor = copy;
+    int error = ENOMEM;
+    while (cursor) {
+        const char *name = strsep(&cursor, "/");
+        if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) {
+            error = ENOTDIR;
+            break;
+        }
+        ntfs_inode *next = ntfs_pathname_to_inode(vol, dir, name);
+        if (!next) { error = errno ?: ENOENT; break; }
+        if (ntfs_inode_close(dir)) {
+            error = errno ?: EIO;
+            dir = next;
+            break;
+        }
+        dir = next;
+        if (!(dir->mrec->flags & MFT_RECORD_IS_DIRECTORY)) { error = ENOTDIR; break; }
+        if (dir->mft_no < FILE_first_user ||
+            (dir->flags & (FILE_ATTR_REPARSE_POINT | FILE_ATTR_ENCRYPTED))) {
+            error = EACCES;
+            break;
+        }
+        if (!cursor) { free(copy); return dir; }
+    }
+    free(copy);
+    ntfs_inode_close(dir);
+    errno = error;
+    return NULL;
+}
+
+int volume_check(TransferVolume *v, const char *parent, const char *folder, int64_t bytes, int64_t items) {
     ntfs_volume *vol = v->disk;
     if (vol->flags & ~SHORT_NAMES_DISABLED) return fail(EBUSY);
     if (vol->major_ver != 3) return fail(ENOTSUP);
@@ -107,13 +144,13 @@ int volume_check(TransferVolume *v, const char *folder, int64_t bytes, int64_t i
     int64_t free_bytes = vol->free_clusters * (int64_t)vol->cluster_size;
     if (free_bytes - bytes < items * (vol->cluster_size + 4096LL) + (4LL << 20))
         return fail(ENOSPC);
-    ntfs_inode *root = ntfs_inode_open(vol, FILE_root);
-    if (!root) return -1;
+    ntfs_inode *target = destination_directory(vol, parent);
+    if (!target) return -1;
     ntfschar *unicode = NULL;
-    int length = unused_name(root, folder, &unicode);
+    int length = unused_name(target, folder, &unicode);
     int error = errno;
     free(unicode);
-    if (ntfs_inode_close(root)) return -1;
+    if (ntfs_inode_close(target)) return -1;
     return length > 0 ? 0 : fail(error);
 }
 

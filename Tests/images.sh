@@ -9,6 +9,7 @@ for sector in 512 4096; do
     .build/Images "$temp" 0
     "$tools/ntfscat" "$image" "/First Copy/Tree/multi.bin" | cmp - "$temp/Tree/multi.bin"
     "$tools/ntfscat" "$image" "/First Copy/Tree/Nested/item-210.txt" | grep -q 'sample 210'
+    "$tools/ntfscat" "$image" "/First Copy/Tree/Nested/Travel 2026/résumé 🎒.txt" | grep -q "Hello from Portage"
     "$tools/ntfsfix" -n "$image"
     echo "Independent reads and NTFS checks passed for $sector-byte sectors."
     second=$(mktemp -d "$PWD/.build/test.XXXXXXXX")

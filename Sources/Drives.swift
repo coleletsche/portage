@@ -159,7 +159,9 @@ struct Drive: Identifiable {
             throw Problem("Cannot read \(name). Reconnect the drive and try again.")
         }
         closedir(directory)
-        guard !FileManager.default.fileExists(atPath: mount.appendingPathComponent(plan.folder).path)
+        try plan.destination.validate(on: mount)
+        let parent = plan.destination.url(on: mount)
+        guard !FileManager.default.fileExists(atPath: parent.appendingPathComponent(plan.folder).path)
         else { throw Problem("“\(plan.folder)” already exists. Choose a new folder name.") }
         report(.init(stage: "Unmounting \(name)"))
         do { _ = try run("/usr/sbin/diskutil", ["unmount", device]) }
@@ -182,6 +184,6 @@ struct Drive: Identifiable {
             throw Problem("\(status) Could not remount \(name). Check it in Disk Utility. \(error.localizedDescription)")
         }
         try result.get()
-        return restored.appendingPathComponent(plan.folder)
+        return plan.destination.url(on: restored).appendingPathComponent(plan.folder, isDirectory: true)
     }
 }
