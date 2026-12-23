@@ -49,6 +49,7 @@ struct Plan {
     private mutating func append(_ urls: [URL], to parent: String, excluding mount: String?) throws {
         var seen = Set<String>()
         for url in urls {
+            try Task.checkCancellation()
             let name = url.lastPathComponent.precomposedStringWithCanonicalMapping
             try Self.validate(name)
             guard seen.insert(name.uppercased()).inserted else {
