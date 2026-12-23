@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>local.portage.NTFSTransfer</string>
+    <key>CFBundleName</key><string>Portage</string>
+    <key>CFBundleDisplayName</key><string>Portage</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleExecutable</key><string>Portage</string>
+    <key>CFBundleIconFile</key><string>Portage.icns</string>
+    <key>CFBundleShortVersionString</key><string>1.0.3</string>
+    <key>CFBundleVersion</key><string>4</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSRemovableVolumesUsageDescription</key><string>Portage needs access to the external NTFS volume you choose to copy and verify your files.</string>
+    <key>NSHumanReadableCopyright</key><string>Portage and NTFS-3G are distributed under GPL v2 or later.</string>
+</dict>
+</plist>
