@@ -47,5 +47,5 @@ test: $(OBJECTS)
 	bash Tests/images.sh
 
 device-test: $(OBJECTS)
-	swiftc $(FLAGS) -DDEVICE_TEST Tests/DeviceTest.swift $(CORE) $(OBJECTS) -o $(BUILD)/DeviceTest
+	swiftc $(FLAGS) -DDEVICE_TEST $(if $(DIRECT),-DDIRECT_IMAGE_TEST) Tests/DeviceTest.swift $(CORE) $(OBJECTS) -o $(BUILD)/DeviceTest
 	$(BUILD)/DeviceTest "$(DEVICE)" "$(MOUNT)"

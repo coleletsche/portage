@@ -88,7 +88,7 @@ struct Drive: Identifiable {
     }
 
     private func openDevice() throws -> Int32 {
-        #if !DEVICE_TEST
+        #if !DEVICE_TEST || DIRECT_IMAGE_TEST
         let file = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
         if file >= 0 { return file }
         guard errno == EACCES || errno == EPERM else {
