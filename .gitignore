@@ -2,3 +2,13 @@
 *.app/
 .DS_Store
 *.swp
+*.dmg
+*.img
+*.sparseimage
+*.sparsebundle/
+*.xcuserstate
+xcuserdata/
+.env
+.env.*
+*.p12
+*.pem
