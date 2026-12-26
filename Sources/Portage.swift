@@ -427,8 +427,38 @@ private struct TransferView: View {
         }.frame(minHeight: 44)
     }
 
+    private func metric(_ title: String, _ value: String) -> some View {
+        VStack(spacing: 4) {
+            Text(value).font(.system(size: 15, weight: .semibold, design: .rounded))
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.72)
+            Text(title).font(.callout).foregroundStyle(muted)
+        }
+        .frame(minWidth: 0, maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title).accessibilityValue(value)
+    }
+
+    private func statistics(_ stats: TransferStats, verifying: Bool) -> some View {
+        let amount = stats.copied.formatted(.byteCount(style: .file, spellsOutZero: false))
+        let total = stats.total.formatted(.byteCount(style: .file, spellsOutZero: false))
+        let speed = stats.bytesPerSecond.flatMap { Int64(exactly: $0.rounded()) }.map {
+            $0.formatted(.byteCount(style: .file, spellsOutZero: false)) + "/s"
+        }
+        return HStack(spacing: 6) {
+            metric("Copied", "\(amount) / \(total)")
+            Divider().frame(height: 28)
+            metric(verifying ? "Read speed" : "Write speed", speed ?? "—")
+            Divider().frame(height: 28)
+            metric("Time left", stats.timeText)
+        }
+        .padding(.vertical, 13).padding(.horizontal, 8)
+        .background(panel, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(border))
+        .help("Time left includes copying and verification.")
+    }
+
     private func activity(_ step: ProgressUpdate) -> some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 14) {
             Spacer()
             ZStack {
                 Circle().stroke(ink.opacity(0.10), lineWidth: 12)
@@ -439,11 +469,16 @@ private struct TransferView: View {
                     Text(percent).font(.system(size: 34, weight: .semibold, design: .rounded))
                         .monospacedDigit().minimumScaleFactor(0.75).lineLimit(1).padding(18)
                 } else { ProgressView().controlSize(.large) }
-            }.frame(width: 196, height: 196)
+            }.frame(width: 174, height: 174)
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel(step.stage).accessibilityValue(step.percentText() ?? "")
-            Text(step.stage).font(.title2.bold())
-            Text(step.name).lineLimit(1).truncationMode(.middle).foregroundStyle(muted).help(step.name)
+            VStack(spacing: 5) {
+                Text(step.stage).font(.title2.bold())
+                Text(step.name).lineLimit(1).truncationMode(.middle).foregroundStyle(muted).help(step.name)
+            }
+            if let stats = step.stats, stats.total > 0 {
+                statistics(stats, verifying: step.stage == "Verifying")
+            }
             Spacer()
             Label(([drive?.name].compactMap { $0 } + outputComponents).joined(separator: "  ›  "),
                   systemImage: "externaldrive.fill").lineLimit(1).truncationMode(.middle)

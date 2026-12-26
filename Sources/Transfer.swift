@@ -191,10 +191,65 @@ struct Plan {
     }
 }
 
+struct TransferStats {
+    let copied: Int64
+    let total: Int64
+    let bytesPerSecond: Double?
+    let secondsLeft: Double?
+
+    var timeText: String {
+        guard let secondsLeft, secondsLeft.isFinite, secondsLeft >= 0 else { return "Estimating…" }
+        if secondsLeft < 1 { return "<1s" }
+        if secondsLeft > 86400 * 365 { return ">365d" }
+        let seconds = Int(ceil(secondsLeft))
+        if seconds >= 86400 { return "\(seconds / 86400)d \(seconds / 3600 % 24)h" }
+        if seconds >= 3600 { return "\(seconds / 3600)h \(seconds / 60 % 60)m" }
+        if seconds >= 60 { return "\(seconds / 60)m \(seconds % 60)s" }
+        return "\(seconds)s"
+    }
+}
+
+// Each pass has its own byte counter and monotonic clock. Item weights used
+// for progress through empty folders never contribute to throughput.
+struct PassMeter {
+    let total: Int64
+    let writing: Bool
+    private var sampledAt: TimeInterval
+    private var sampledBytes: Int64 = 0
+    private var rate: Double?
+
+    init(total: Int64, writing: Bool, start: TimeInterval) {
+        self.total = total
+        self.writing = writing
+        sampledAt = start
+    }
+
+    mutating func sample(bytes: Int64, at now: TimeInterval) -> TransferStats {
+        let elapsed = now - sampledAt
+        if elapsed >= 0.5 {
+            let current = Double(bytes - sampledBytes) / elapsed
+            // Smooth bursts with a three-second time constant.
+            if let previous = rate, previous > 0 {
+                rate = current + (previous - current) * exp(-elapsed / 3)
+            } else if current > 0 {
+                rate = current
+            }
+            sampledAt = now
+            sampledBytes = bytes
+        }
+        // Use write speed as a proxy for the pending read-back until it starts.
+        let remaining = Double(total - bytes) + (writing ? Double(total) : 0)
+        let eta = rate.flatMap { $0 > 0 ? remaining / $0 : nil }
+        return TransferStats(copied: writing ? bytes : total, total: total,
+                             bytesPerSecond: rate, secondsLeft: eta)
+    }
+}
+
 struct ProgressUpdate {
     let stage: String
     var name = ""
     var fraction: Double? = nil
+    var stats: TransferStats?
 
     func percentText(locale: Locale = .current) -> String? {
         guard let fraction else { return nil }
@@ -252,21 +307,23 @@ enum Engine {
         var hashes = [SHA256.Digest]()
         var inputError: Error?
         var buffer = Data(count: 1024 * 1024)
-        var last = Date.distantPast
         let total = Double(plan.bytes) + Double(plan.entries.count)
         var done = 0.0
 
-        func update(_ writing: Bool, _ name: String) {
-            if Date().timeIntervalSince(last) > 0.08 {
-                last = Date()
-                report(.init(stage: writing ? "Copying" : "Verifying", name: name, fraction: done / (2 * total)))
-            }
-        }
-
         func pass(_ v: OpaquePointer, writing: Bool) throws {
-            last = .distantPast
+            var meter = PassMeter(total: plan.bytes, writing: writing, start: ProcessInfo.processInfo.systemUptime)
+            var bytes: Int64 = 0
+            var last = -Double.infinity
+            func update(_ name: String, force: Bool = false) {
+                let now = ProcessInfo.processInfo.systemUptime
+                guard force || now - last >= 0.1 else { return }
+                last = now
+                let stats = meter.sample(bytes: bytes, at: now)
+                report(.init(stage: writing ? "Copying" : "Verifying", name: name,
+                             fraction: done / (2 * total), stats: stats))
+            }
             for (index, item) in plan.entries.enumerated() {
-                update(writing, item.name)
+                update(item.name)
                 var input: FileHandle?
                 if writing, let source = item.source {
                     do {
@@ -306,7 +363,8 @@ enum Engine {
                     hash.update(data: buffer)
                     remaining -= Int64(buffer.count)
                     done += Double(buffer.count)
-                    update(writing, item.name)
+                    bytes += Int64(buffer.count)
+                    update(item.name)
                 }
                 guard item_close(v) == 0 else { throw Problem("Could not finish “\(item.name)”. Check the drive in Windows.") }
                 if inputError != nil { return }
@@ -322,6 +380,7 @@ enum Engine {
                     throw Problem("Verification failed for “\(item.path)”. Keep your original and check the drive.")
                 }
                 done += 1
+                if writing && index == plan.entries.count - 1 { update(item.name, force: true) }
             }
         }
 

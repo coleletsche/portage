@@ -30,9 +30,32 @@ private func testDiskClassification() {
     print("Passed external partition, whole disk and excluded device checks.")
 }
 
+private func testTransferStats() {
+    var write = PassMeter(total: 1_000, writing: true, start: 20)
+    let start = write.sample(bytes: 0, at: 20)
+    precondition(start.secondsLeft == nil && start.bytesPerSecond == nil)
+    let first = write.sample(bytes: 100, at: 21)
+    precondition(first.copied == 100 && first.bytesPerSecond == 100)
+    precondition(first.secondsLeft == 19) // 900 to copy + 1,000 to verify
+    let burst = write.sample(bytes: 500, at: 22)
+    precondition(burst.bytesPerSecond! > 100 && burst.bytesPerSecond! < 400)
+    var read = PassMeter(total: 1_000, writing: false, start: 50)
+    precondition(read.sample(bytes: 0, at: 50).bytesPerSecond == nil)
+    let verifying = read.sample(bytes: 250, at: 51)
+    precondition(verifying.copied == 1_000 && verifying.bytesPerSecond == 250)
+    precondition(verifying.secondsLeft == 3)
+    var empty = PassMeter(total: 0, writing: true, start: 0)
+    precondition(empty.sample(bytes: 0, at: 1).secondsLeft == nil)
+    for (seconds, label) in [(0.3, "<1s"), (59.9, "1m 0s"), (3612, "1h 0m"), (90000, "1d 1h")] {
+        precondition(TransferStats(copied: 0, total: 1, bytesPerSecond: nil, secondsLeft: seconds).timeText == label)
+    }
+    print("Passed throughput, smoothing, verification and ETA checks.")
+}
+
 @main struct Images {
     static func main() throws {
         testDiskClassification()
+        testTransferStats()
         for (fraction, expected) in [(0.0, "0.00%"), (0.5, "50.00%"), (0.12341, "12.34%"),
                                      (0.999999, "99.99%"), (1.0, "100.00%")] {
             let step = ProgressUpdate(stage: "Testing", fraction: fraction)
@@ -97,7 +120,16 @@ private func testDiskClassification() {
         expectFailure("destination drive") { _ = try Plan(scan: scan, folder: nil, excluding: tree) }
         precondition(plan.files == 243)
         var stages = [String]()
-        try Engine.copy(plan, to: fd) { stages.append($0.stage) }
+        var copied: Int64 = 0
+        try Engine.copy(plan, to: fd) { step in
+            stages.append(step.stage)
+            if step.stage == "Copying" || step.stage == "Verifying" {
+                guard let stats = step.stats else { fatalError("Missing transfer statistics") }
+                precondition(stats.total == plan.bytes && stats.copied >= copied && stats.copied <= plan.bytes)
+                if step.stage == "Verifying" { precondition(copied == plan.bytes) }
+                copied = stats.copied
+            }
+        }
         precondition(stages.contains("Copying") && stages.contains("Verifying") && stages.last == "Verified")
         func fingerprint() throws -> SHA256.Digest { try SHA256.hash(data: Data(contentsOf: image)) }
         func unchanged(_ detail: String, _ operation: () throws -> Void) throws {

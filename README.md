@@ -13,7 +13,7 @@
 
 <p align="center">
   <img src="Docs/Images/destination.png" width="48%" alt="Portage in light mode with three items ready to copy directly into Photos › Trips">
-  <img src="Docs/Images/progress.png" width="48%" alt="Portage in dark mode showing 32.78% progress and the current file">
+  <img src="Docs/Images/progress.png" width="48%" alt="Portage in dark mode showing 32.78% progress, copied bytes, write speed and estimated time left">
 </p>
 
 Portage is a small Mac app for occasional transfers to external Windows drives. Drop in files or folders, choose a destination and let Portage copy and verify them. Your originals stay on your Mac. No kernel extension, background service or FUSE installation is required.
@@ -47,6 +47,12 @@ The build produces a locally signed app in the project folder. Write access is l
 
 4. Click **Copy to Drive** as soon as you’re ready. If Portage is still counting files, **Preparing transfer…** appears until the scan finishes. Review the size and destination, then confirm. Allow removable-volume access and authorize macOS’s `authopen` utility if prompted. The drive briefly disappears from Finder. Keep it connected.
 5. Wait for **Copy complete**. Use **Show in Finder** to inspect the result or **⌘N** to start another transfer. Eject the drive in Finder before disconnecting.
+
+### Reading the transfer screen
+
+The ring tracks copying and verification together. **Copied** counts file contents once, so it reaches the total when the ring is halfway around. **Write speed** changes to **Read speed** when Portage verifies the files.
+
+**Time left** estimates both passes. Portage initially uses the recent write speed to estimate verification time, then switches to measured read speed. The estimate can change as the drive speeds up or slows down.
 
 ### Symbolic links
 
