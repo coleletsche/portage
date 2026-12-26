@@ -85,7 +85,16 @@ private func testDiskClassification() {
         expectFailure("Windows-compatible") { _ = try Destination([".."]) }
         expectFailure("system folders") { _ = try Destination(["$RECYCLE.BIN"]) }
 
-        let plan = try Plan(sources: [tree], folder: "First Copy")
+        // One directory enumeration feeds both modes and the final mount check.
+        let scan = try SourceScan(sources: [tree, link])
+        let plan = try Plan(scan: scan, folder: "First Copy")
+        let target = try Destination(["Photos", "Trips"])
+        let rebased = try Plan(scan: scan, folder: nil, destination: target)
+        precondition(rebased.entries.first?.path == "/Photos/Trips/Tree")
+        precondition(rebased.entries.contains { $0.path == "/Photos/Trips/Tree/Nested/Empty" })
+        precondition(rebased.topLevelNames == ["Tree"] && plan.topLevelNames == ["First Copy"])
+        precondition(scan.files == plan.files && scan.bytes == rebased.bytes && scan.skippedLinks == [link.path])
+        expectFailure("destination drive") { _ = try Plan(scan: scan, folder: nil, excluding: tree) }
         precondition(plan.files == 243)
         var stages = [String]()
         try Engine.copy(plan, to: fd) { stages.append($0.stage) }
@@ -97,6 +106,28 @@ private func testDiskClassification() {
             let after = try fingerprint()
             precondition(before == after, "Rejected operation changed disk")
         }
+        let scratch = base.appendingPathComponent("Mutable")
+        try fm.createDirectory(at: scratch, withIntermediateDirectories: false)
+        let mutable = scratch.appendingPathComponent("sample")
+        try Data("one".utf8).write(to: mutable)
+        func rejectStale(_ selection: URL, mutate: () throws -> Void) throws {
+            let cached = try SourceScan(sources: [selection])
+            try mutate()
+            try unchanged("changed") {
+                try Engine.copy(Plan(scan: cached, folder: "Stale"), to: fd) { _ in }
+            }
+        }
+        try rejectStale(mutable) { try Data("longer".utf8).write(to: mutable) }
+        try rejectStale(scratch) { try Data().write(to: scratch.appendingPathComponent("added")) }
+        try rejectStale(mutable) {
+            try fm.removeItem(at: mutable)
+            try fm.createSymbolicLink(at: mutable, withDestinationURL: file)
+        }
+        try rejectStale(scratch) {
+            try fm.removeItem(at: mutable)
+            try Data().write(to: mutable)
+        }
+        print("Passed scan reuse, destination binding and stale source checks.")
         try unchanged("already exists") {
             try Engine.copy(Plan(sources: [file], folder: "first COPY"), to: fd) { _ in }
         }

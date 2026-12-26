@@ -45,6 +45,11 @@ private func defaultFolder() -> String {
     }
 }
 
+private struct ScanRequest: Equatable {
+    let sources: [URL]
+    let revision: Int
+}
+
 private struct TransferView: View {
     @State private var sources = [URL]()
     @State private var drives = [Drive]()
@@ -57,8 +62,17 @@ private struct TransferView: View {
     @State private var pending: Drive?
     @AppStorage("skipLinksWithoutAsking") private var skipWithoutAsking = false
     @State private var rememberSkip = false
-    @State private var previewNames = [String]()
-    @State private var previewLinks = [String]()
+    @State private var completedRequest: ScanRequest?
+    @State private var scanResult: Result<SourceScan, Error>?
+    private var request: ScanRequest { ScanRequest(sources: sources, revision: rescanID) }
+    private var scan: SourceScan? {
+        guard completedRequest == request else { return nil }
+        return try? scanResult?.get()
+    }
+    private var sourceError: String? {
+        guard completedRequest == request, case .failure(let error) = scanResult else { return nil }
+        return error.localizedDescription
+    }
     @State private var skippedLinks = [String]()
     @State private var showReport = false
     @State private var help = false
@@ -69,8 +83,6 @@ private struct TransferView: View {
     @State private var resultText = ""
     @State private var refreshID = 0
     @State private var rescanID = 0
-    @State private var summary = ""
-    @State private var sourceError: String?
     @State private var collision: String?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -83,7 +95,7 @@ private struct TransferView: View {
     private var panel: Color { Color.primary.opacity(scheme == .dark ? 0.044 : 0.026) }
     private var border: Color { Color.primary.opacity(0.105) }
     private var ready: Bool {
-        !sources.isEmpty && !summary.isEmpty && drive != nil && !scanning && issue == nil
+        !sources.isEmpty && drive != nil && !scanning && issue == nil
     }
     private var newFolder: String? { createSubfolder ? folder : nil }
     private var outputComponents: [String] { parent.components + (newFolder.map { [$0] } ?? []) }
@@ -97,7 +109,7 @@ private struct TransferView: View {
     private var destinationCheck: DestinationCheck? {
         guard let mount = drive?.mount, !sources.isEmpty, !busy, result == nil,
               !scanning, folderError == nil, sourceError == nil else { return nil }
-        return DestinationCheck(directory: parent.url(on: mount), names: newFolder.map { [$0] } ?? previewNames)
+        return DestinationCheck(directory: parent.url(on: mount), names: newFolder.map { [$0] } ?? scan?.topLevelNames ?? [])
     }
 
     var body: some View {
@@ -121,8 +133,7 @@ private struct TransferView: View {
         .onReceive(notifications.publisher(for: NSWorkspace.didMountNotification)) { _ in refresh() }
         .onReceive(notifications.publisher(for: NSWorkspace.didUnmountNotification)) { _ in refresh() }
         .onChange(of: selected) { _, _ in parent = .root }
-        .task(id: rescanID) { await summarize(sources) }
-        .onChange(of: sources) { _, _ in rescanID += 1 }
+        .task(id: request) { [request] in await summarize(request) }
         .task(id: destinationCheck) {
             collision = nil
             guard let check = destinationCheck else { return }
@@ -133,7 +144,20 @@ private struct TransferView: View {
             if !Task.isCancelled { collision = conflict }
         }
         .sheet(item: $pending) { target in
-            confirmation(target)
+            if selected != target.id || issue != nil {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Transfer unavailable").font(.headline)
+                    Text(issue ?? "The drive changed. Choose a destination again.")
+                    HStack {
+                        Spacer()
+                        Button("Back") { pending = nil }.keyboardShortcut(.cancelAction)
+                    }
+                }.padding(24).frame(width: 420)
+            } else if let scan {
+                confirmation(target, scan: scan)
+            } else {
+                preparation
+            }
         }
         .sheet(isPresented: $showReport) {
             VStack(alignment: .leading, spacing: 14) {
@@ -166,13 +190,24 @@ private struct TransferView: View {
             .background(panel, in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private func confirmation(_ target: Drive) -> some View {
+    private var preparation: some View {
+        HStack(spacing: 16) {
+            ProgressView().controlSize(.small)
+            Text("Preparing transfer…").font(.headline)
+            Spacer()
+            Button("Cancel") { pending = nil }.keyboardShortcut(.cancelAction)
+        }.padding(24).frame(width: 420)
+    }
+
+    private func confirmation(_ target: Drive, scan: SourceScan) -> some View {
+        let previewLinks = scan.skippedLinks
         let review = !previewLinks.isEmpty && !skipWithoutAsking
         let path = ([target.name] + outputComponents).joined(separator: "  ›  ")
         return VStack(alignment: .leading, spacing: 14) {
             Text(review ? "Skip \(linkCount(previewLinks.count)) and copy?" : "Copy to \(target.name)?")
                 .font(.title2.bold())
             Label(path, systemImage: "externaldrive.fill").fontWeight(.medium).foregroundStyle(ink)
+            Text(summary(scan)).foregroundStyle(muted).monospacedDigit()
             if review {
                 Text("Portage skips symbolic links without following them. Other files and folders will copy as usual.")
                 linkList(previewLinks)
@@ -190,7 +225,7 @@ private struct TransferView: View {
                 Button(review ? "Skip Links & Copy" : "Copy") {
                     pending = nil
                     if review && rememberSkip { skipWithoutAsking = true }
-                    transfer(to: target)
+                    transfer(to: target, scan: scan)
                 }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(accent)
                     .disabled(selected != target.id || !ready)
             }.controlSize(.large)
@@ -379,7 +414,7 @@ private struct TransferView: View {
                     Label(issue, systemImage: "exclamationmark.triangle").lineLimit(2).multilineTextAlignment(.leading)
                 }.buttonStyle(.plain).help(issue)
             } else if !sources.isEmpty {
-                Text(summary.isEmpty ? "Calculating size…" : summary).foregroundStyle(muted).monospacedDigit()
+                Text(scan.map(summary) ?? "Calculating size…").foregroundStyle(muted).monospacedDigit()
             }
             Spacer()
             Button { rememberSkip = false; pending = drive } label: {
@@ -467,26 +502,24 @@ private struct TransferView: View {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
-    private func summarize(_ selection: [URL]) async {
-        summary = ""
-        sourceError = nil
-        previewNames = []
-        previewLinks = []
-        guard !selection.isEmpty else { return }
+    private func summary(_ scan: SourceScan) -> String {
+        guard scan.files > 0 else { return "Folders only" }
+        let count = scan.files == 1 ? "1 file" : "\(scan.files) files"
+        return "\(count)  ·  \(Self.size(scan.bytes))"
+    }
+
+    private func summarize(_ selection: ScanRequest) async {
+        guard !Task.isCancelled, request == selection else { return }
+        completedRequest = nil
+        scanResult = nil
+        guard !selection.sources.isEmpty else { return }
         let worker = Task.detached(priority: .utility) {
-            let plan = try Plan(sources: selection, folder: nil)
-            return (files: plan.files, bytes: plan.bytes, names: plan.topLevelNames, links: plan.skippedLinks)
+            try SourceScan(sources: selection.sources)
         }
-        do {
-            let plan = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
-            guard !Task.isCancelled else { return }
-            previewLinks = plan.links
-            previewNames = plan.names
-            let count = plan.files == 0 ? "Folders only" : plan.files == 1 ? "1 file" : "\(plan.files) files"
-            summary = plan.files == 0 ? count : "\(count)  ·  \(Self.size(plan.bytes))"
-        } catch {
-            if !Task.isCancelled { sourceError = error.localizedDescription }
-        }
+        let outcome = await withTaskCancellationHandler(operation: { await worker.result }, onCancel: { worker.cancel() })
+        guard !Task.isCancelled, request == selection else { return }
+        scanResult = outcome
+        completedRequest = selection
     }
 
     private func choose() {
@@ -520,20 +553,16 @@ private struct TransferView: View {
         }
     }
 
-    private func transfer(to target: Drive) {
-        guard target.id == selected else { problem = "The drive changed. Choose a destination again."; return }
-        let urls = sources, name = newFolder, destination = parent
-        let approvedLinks = previewLinks
+    private func transfer(to target: Drive, scan: SourceScan) {
+        guard ready, completedRequest == request, target.id == selected else { problem = "The drive changed. Choose a destination again."; return }
+        let name = newFolder, destination = parent
         progress = .init(stage: "Preparing files")
         AppDelegate.transferring = true
         let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled],
                                                               reason: "Copying files to NTFS")
         DispatchQueue.global(qos: .userInitiated).async {
             let outcome = Result { () -> (URL, Int, [String], [String]) in
-                let plan = try Plan(sources: urls, folder: name, destination: destination, excluding: target.mount)
-                guard plan.skippedLinks == approvedLinks else {
-                    throw Problem("The symbolic links changed. Review the selection and try again.")
-                }
+                let plan = try Plan(scan: scan, folder: name, destination: destination, excluding: target.mount)
                 let location = try target.transfer(plan) { step in
                     DispatchQueue.main.async { progress = step }
                 }

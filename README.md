@@ -45,7 +45,7 @@ The build produces a locally signed app in the project folder. Write access is l
    | **Copy directly** · default | `Photos/Trips/beach.jpg` |
    | **New folder** · enter “Summer” | `Photos/Trips/Summer/beach.jpg` |
 
-4. Click **Copy to Drive** and confirm the path. Allow removable-volume access and authorize macOS’s `authopen` utility if prompted. The drive briefly disappears from Finder. Keep it connected.
+4. Click **Copy to Drive** as soon as you’re ready. If Portage is still counting files, **Preparing transfer…** appears until the scan finishes. Review the size and destination, then confirm. Allow removable-volume access and authorize macOS’s `authopen` utility if prompted. The drive briefly disappears from Finder. Keep it connected.
 5. Wait for **Copy complete**. Use **Show in Finder** to inspect the result or **⌘N** to start another transfer. Eject the drive in Finder before disconnecting.
 
 ### Symbolic links

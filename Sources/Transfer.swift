@@ -7,12 +7,99 @@ struct Problem: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+// Keep a compact identity for each directory entry, including skipped links.
+// A directory's change time also catches additions after enumeration.
+struct SourceStamp: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let kind: mode_t
+    let size: Int64
+    let modified, changed: Int
+    let modifiedNS, changedNS: Int
+
+    init(_ info: stat) {
+        device = info.st_dev
+        inode = info.st_ino
+        kind = info.st_mode & S_IFMT
+        size = info.st_size
+        modified = info.st_mtimespec.tv_sec
+        changed = info.st_ctimespec.tv_sec
+        modifiedNS = info.st_mtimespec.tv_nsec
+        changedNS = info.st_ctimespec.tv_nsec
+    }
+
+    static func read(_ url: URL) throws -> SourceStamp {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            throw Problem("Cannot inspect “\(url.path)” (\(String(cString: strerror(errno)))).")
+        }
+        return SourceStamp(info)
+    }
+}
+
+struct SourceScan {
+    struct Item {
+        let url: URL
+        let parent: String
+        let name: String
+        let stamp: SourceStamp
+    }
+
+    private(set) var items = [Item]()
+    private(set) var bytes: Int64 = 0
+    private(set) var files = 0
+    private(set) var topLevelNames = [String]()
+    private(set) var skippedLinks = [String]()
+
+    init(sources: [URL]) throws {
+        guard !sources.isEmpty else { throw Problem("Add files or folders first.") }
+        try append(sources, parent: "")
+        guard !topLevelNames.isEmpty else {
+            throw Problem("Only symbolic links selected. Add a regular file or folder to copy.")
+        }
+        skippedLinks.sort()
+    }
+
+    private mutating func append(_ urls: [URL], parent: String) throws {
+        var seen = Set<String>()
+        for url in urls {
+            try Task.checkCancellation()
+            let stamp = try SourceStamp.read(url)
+            let name = url.lastPathComponent.precomposedStringWithCanonicalMapping
+            items.append(Item(url: url, parent: parent, name: name, stamp: stamp))
+            if stamp.kind == S_IFLNK {
+                skippedLinks.append(url.path)
+                continue
+            }
+            try Plan.validate(name)
+            guard seen.insert(name.uppercased()).inserted else {
+                throw Problem("Two items named “\(name)” would share a destination. Rename one first.")
+            }
+            if parent.isEmpty { topLevelNames.append(name) }
+            switch stamp.kind {
+            case S_IFDIR:
+                let children = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+                try append(children, parent: parent + "/" + name)
+            case S_IFREG:
+                guard FileManager.default.isReadableFile(atPath: url.path) else {
+                    throw Problem("Cannot read “\(url.path)”. Check file permissions.")
+                }
+                guard stamp.size >= 0, stamp.size < Int64.max - bytes else { throw Problem("Selection is too large.") }
+                bytes += stamp.size
+                files += 1
+            default:
+                throw Problem("“\(url.path)” is a special file. Choose regular files and folders.")
+            }
+        }
+    }
+}
+
 struct Entry {
     let source: URL?
     let parent: String
     let name: String
     let size: Int64
-    let modified: Date?
+    let stamp: SourceStamp?
     var directory: Bool { source == nil }
     var path: String { parent == "/" ? "/" + name : parent + "/" + name }
 }
@@ -42,69 +129,64 @@ struct Plan {
         }
     }
 
-    // nil copies the selected items directly. An empty name is still invalid.
     init(sources: [URL], folder: String?, destination: Destination = .root, excluding mount: URL? = nil) throws {
-        self.destination = destination
-        self.folder = folder?.precomposedStringWithCanonicalMapping
-        guard !sources.isEmpty else { throw Problem("Add files or folders first.") }
-        var parent = destination.path
-        if let name = self.folder {
-            try Self.validate(name)
-            let root = Entry(source: nil, parent: parent, name: name, size: 0, modified: nil)
-            guard root.path.utf16.count < 32000 else { throw Problem("Destination path is too long.") }
-            entries.append(root)
-            parent = root.path
-        }
-        let initialCount = entries.count
-        try append(sources, to: parent, excluding: mount?.resolvingSymlinksInPath().path)
-        guard entries.count > initialCount else {
-            throw Problem("Only symbolic links selected. Add a regular file or folder to copy.")
-        }
-        let directory = destination.path
-        topLevelNames = entries.lazy.filter { $0.parent == directory }.map(\.name)
-        skippedLinks.sort()
+        try self.init(scan: SourceScan(sources: sources), folder: folder, destination: destination, excluding: mount)
     }
 
-    private mutating func append(_ urls: [URL], to parent: String, excluding mount: String?) throws {
-        var seen = Set<String>()
-        for url in urls {
-            try Task.checkCancellation()
-            // Inspect the directory entry before resolving paths or validating
-            // NTFS names. A link can be dangling, cyclic or outside the selection.
-            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-            if attrs[.type] as? FileAttributeType == .typeSymbolicLink {
-                skippedLinks.append(url.path)
-                continue
-            }
-            let name = url.lastPathComponent.precomposedStringWithCanonicalMapping
+    // Bind the scan to the final destination without enumerating directories again.
+    init(scan: SourceScan, folder: String?, destination: Destination = .root, excluding mount: URL? = nil) throws {
+        self.destination = destination
+        self.folder = folder?.precomposedStringWithCanonicalMapping
+        bytes = scan.bytes
+        files = scan.files
+        skippedLinks = scan.skippedLinks
+        topLevelNames = self.folder.map { [$0] } ?? scan.topLevelNames
+        var base = destination.path
+        if let name = self.folder {
             try Self.validate(name)
-            guard seen.insert(name.uppercased()).inserted else {
-                throw Problem("Two items named “\(name)” would share a destination. Rename one first.")
+            let root = Entry(source: nil, parent: base, name: name, size: 0, stamp: nil)
+            entries.append(root)
+            base = root.path
+        }
+        let prefix = base == "/" ? "" : base
+        // A mounted external volume has its own device ID. Check every item,
+        // including nested mounts, without resolving every path component again.
+        let excluded = mount?.resolvingSymlinksInPath()
+        let excludedDevice: dev_t?
+        if let excluded {
+            let volume = try SourceStamp.read(excluded)
+            let parent = try SourceStamp.read(excluded.deletingLastPathComponent())
+            excludedDevice = volume.device == parent.device ? nil : volume.device
+        } else {
+            excludedDevice = nil
+        }
+        for item in scan.items {
+            try Task.checkCancellation()
+            let url = item.url
+            guard try SourceStamp.read(url) == item.stamp else {
+                throw Problem("“\(item.name)” changed. Review the updated selection and try again.")
             }
-            let path = url.resolvingSymlinksInPath().path
-            if let mount, path == mount || path.hasPrefix(mount + "/") {
-                throw Problem("Remove “\(name)” from the queue. It is on the destination drive.")
-            }
-            switch attrs[.type] as? FileAttributeType {
-            case .typeDirectory:
-                let dir = Entry(source: nil, parent: parent, name: name, size: 0, modified: nil)
-                guard dir.path.utf16.count < 32000 else { throw Problem("Folder path is too long.") }
-                entries.append(dir)
-                let children = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
-                try append(children, to: dir.path, excluding: mount)
-            case .typeRegular:
-                guard let size = (attrs[.size] as? NSNumber)?.int64Value,
-                      FileManager.default.isReadableFile(atPath: url.path) else {
-                    throw Problem("Cannot read “\(url.path)”. Check file permissions.")
+            if item.stamp.kind == S_IFLNK { continue }
+            if let excluded {
+                let onDestination: Bool
+                if let excludedDevice {
+                    onDestination = item.stamp.device == excludedDevice
+                } else {
+                    let path = url.resolvingSymlinksInPath().path
+                    onDestination = path == excluded.path || path.hasPrefix(excluded.path + "/")
                 }
-                guard size >= 0, size < Int64.max - bytes else { throw Problem("Selection is too large.") }
-                entries.append(Entry(source: url, parent: parent, name: name, size: size,
-                                     modified: attrs[.modificationDate] as? Date))
-                bytes += size
-                files += 1
-            default:
-                throw Problem("“\(url.path)” is a special file. Choose regular files and folders.")
+                if onDestination {
+                    throw Problem("Remove “\(item.name)” from the queue. It is on the destination drive.")
+                }
             }
+            guard FileManager.default.isReadableFile(atPath: url.path) else {
+                throw Problem("Cannot read “\(url.path)”. Check file permissions.")
+            }
+            let file = item.stamp.kind == S_IFREG
+            let entry = Entry(source: file ? url : nil, parent: item.parent.isEmpty ? base : prefix + item.parent,
+                              name: item.name, size: file ? item.stamp.size : 0, stamp: item.stamp)
+            guard entry.path.utf16.count < 32000 else { throw Problem("Destination path is too long.") }
+            entries.append(entry)
         }
     }
 }
@@ -188,14 +270,16 @@ enum Engine {
                 var input: FileHandle?
                 if writing, let source = item.source {
                     do {
-                        let attrs = try FileManager.default.attributesOfItem(atPath: source.path)
-                        guard attrs[.type] as? FileAttributeType == .typeRegular,
-                              attrs[.modificationDate] as? Date == item.modified,
-                              (attrs[.size] as? NSNumber)?.int64Value == item.size else {
+                        guard try SourceStamp.read(source) == item.stamp else {
                             throw Problem("“\(item.name)” changed. Wait for edits to finish and try again.")
                         }
                         let file = open(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
                         guard file >= 0 else { throw Problem("Cannot open “\(item.name)” for reading.") }
+                        var info = stat()
+                        guard fstat(file, &info) == 0, SourceStamp(info) == item.stamp else {
+                            close(file)
+                            throw Problem("“\(item.name)” changed before copying.")
+                        }
                         input = FileHandle(fileDescriptor: file, closeOnDealloc: true)
                     } catch { inputError = error; return }
                 }
@@ -227,9 +311,7 @@ enum Engine {
                 guard item_close(v) == 0 else { throw Problem("Could not finish “\(item.name)”. Check the drive in Windows.") }
                 if inputError != nil { return }
                 if writing, let source = item.source {
-                    let attrs = try? FileManager.default.attributesOfItem(atPath: source.path)
-                    guard attrs?[.modificationDate] as? Date == item.modified,
-                          (attrs?[.size] as? NSNumber)?.int64Value == item.size else {
+                    guard (try? SourceStamp.read(source)) == item.stamp else {
                         inputError = Problem("“\(item.name)” changed during the copy.")
                         return
                     }
