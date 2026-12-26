@@ -67,7 +67,12 @@ private func testDiskClassification() {
         for bad in ["../escape", ":", "a|b", ".", "con.txt", "AUX", "lpt2", "trail ", "trail.", ""] {
             expectFailure("Windows-compatible") { try Plan.validate(bad) }
         }
-        expectFailure("special file") { _ = try Plan(sources: [link], folder: "Copy") }
+        for folder: String? in [nil, "Copy"] {
+            expectFailure("Only symbolic links") { _ = try Plan(sources: [link], folder: folder) }
+        }
+        let fifo = base.appendingPathComponent("pipe")
+        precondition(mkfifo(fifo.path, 0o600) == 0)
+        expectFailure("special file") { _ = try Plan(sources: [file, fifo], folder: nil) }
         expectFailure("share a destination") { _ = try Plan(sources: [file, file], folder: "Copy") }
         expectFailure("destination drive") { _ = try Plan(sources: [file], folder: "Copy", excluding: tree) }
 
@@ -128,6 +133,25 @@ private func testDiskClassification() {
             }
         }
         print("Passed nested folder, selection boundary and unchanged-disk checks.")
+        let env = base.appendingPathComponent(".venv")
+        let bin = env.appendingPathComponent("bin")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        try Data("activate".utf8).write(to: bin.appendingPathComponent("activate"))
+        var skipped = [link.path]
+        for (name, target) in [("python", file.path), ("cycle", ".."), ("bad?", "missing"), ("alias", "activate")] {
+            let path = bin.appendingPathComponent(name).path
+            try fm.createSymbolicLink(atPath: path, withDestinationPath: target)
+            skipped.append(path)
+        }
+        for folder: String? in [nil, "Project"] {
+            let mixed = try Plan(sources: [env, link], folder: folder, excluding: tree)
+            precondition(mixed.skippedLinks == skipped.sorted())
+            precondition(mixed.topLevelNames == [folder ?? ".venv"])
+            precondition(mixed.files == 1 && mixed.bytes == 8)
+            precondition(mixed.entries.map(\.name) == [folder].compactMap { $0 } + [".venv", "bin", "activate"])
+            try Engine.copy(mixed, to: fd) { _ in }
+        }
+        print("Passed mixed, cyclic, dangling, external and links-only selection checks.")
         let huge = base.appendingPathComponent("huge")
         try Data().write(to: huge)
         guard truncate(huge.path, 200 * 1024 * 1024) == 0 else { fatalError("truncate") }

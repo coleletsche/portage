@@ -55,6 +55,12 @@ private struct TransferView: View {
     @State private var targeted = false
     @State private var scanning = false
     @State private var pending: Drive?
+    @AppStorage("skipLinksWithoutAsking") private var skipWithoutAsking = false
+    @State private var rememberSkip = false
+    @State private var previewNames = [String]()
+    @State private var previewLinks = [String]()
+    @State private var skippedLinks = [String]()
+    @State private var showReport = false
     @State private var help = false
     @State private var problem: String?
     @State private var progress: ProgressUpdate?
@@ -62,6 +68,7 @@ private struct TransferView: View {
     @State private var copiedItems = [URL]()
     @State private var resultText = ""
     @State private var refreshID = 0
+    @State private var rescanID = 0
     @State private var summary = ""
     @State private var sourceError: String?
     @State private var collision: String?
@@ -90,7 +97,7 @@ private struct TransferView: View {
     private var destinationCheck: DestinationCheck? {
         guard let mount = drive?.mount, !sources.isEmpty, !busy, result == nil,
               !scanning, folderError == nil, sourceError == nil else { return nil }
-        return DestinationCheck(directory: parent.url(on: mount), names: Plan.names(sources: sources, folder: newFolder))
+        return DestinationCheck(directory: parent.url(on: mount), names: newFolder.map { [$0] } ?? previewNames)
     }
 
     var body: some View {
@@ -114,7 +121,8 @@ private struct TransferView: View {
         .onReceive(notifications.publisher(for: NSWorkspace.didMountNotification)) { _ in refresh() }
         .onReceive(notifications.publisher(for: NSWorkspace.didUnmountNotification)) { _ in refresh() }
         .onChange(of: selected) { _, _ in parent = .root }
-        .task(id: sources) { await summarize(sources) }
+        .task(id: rescanID) { await summarize(sources) }
+        .onChange(of: sources) { _, _ in rescanID += 1 }
         .task(id: destinationCheck) {
             collision = nil
             guard let check = destinationCheck else { return }
@@ -124,18 +132,69 @@ private struct TransferView: View {
             let conflict = try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
             if !Task.isCancelled { collision = conflict }
         }
-        .alert("Copy to \(pending?.name ?? "drive")?", isPresented: Binding(
-            get: { pending != nil }, set: { if !$0 { pending = nil } }
-        ), presenting: pending) { target in
-            Button("Cancel", role: .cancel) {}
-            Button("Copy") { transfer(to: target) }
-        } message: { target in
-            let path = ([target.name] + outputComponents).joined(separator: "  ›  ")
-            Text("\(path)\n\nClose open files on the drive. It will briefly disappear from Finder. Keep it connected until verification finishes.")
+        .sheet(item: $pending) { target in
+            confirmation(target)
+        }
+        .sheet(isPresented: $showReport) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(linkCount(skippedLinks.count) + " skipped").font(.title2.bold())
+                linkList(skippedLinks)
+                HStack {
+                    Spacer()
+                    Button("Done") { showReport = false }.keyboardShortcut(.defaultAction)
+                }
+            }.padding(24).frame(width: 490)
         }
         .alert("Portage", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
             Button("OK") { problem = nil }
         } message: { Text(problem ?? "") }
+    }
+
+    private func linkCount(_ count: Int) -> String {
+        count == 1 ? "1 symbolic link" : "\(count) symbolic links"
+    }
+
+    private func linkList(_ paths: [String]) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(paths.indices, id: \.self) { index in
+                    Text(verbatim: paths[index]).font(.callout.monospaced())
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
+        }.frame(height: min(190, CGFloat(paths.count) * 44 + 24))
+            .background(panel, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func confirmation(_ target: Drive) -> some View {
+        let review = !previewLinks.isEmpty && !skipWithoutAsking
+        let path = ([target.name] + outputComponents).joined(separator: "  ›  ")
+        return VStack(alignment: .leading, spacing: 14) {
+            Text(review ? "Skip \(linkCount(previewLinks.count)) and copy?" : "Copy to \(target.name)?")
+                .font(.title2.bold())
+            Label(path, systemImage: "externaldrive.fill").fontWeight(.medium).foregroundStyle(ink)
+            if review {
+                Text("Portage skips symbolic links without following them. Other files and folders will copy as usual.")
+                linkList(previewLinks)
+                Toggle("Remember my choice", isOn: $rememberSkip).toggleStyle(.checkbox)
+                if rememberSkip {
+                    Text("Future transfers will skip links automatically. Change this in Help (?).")
+                        .font(.callout).foregroundStyle(muted)
+                }
+            }
+            Text("Close open files on the drive. It will briefly disappear from Finder. Keep it connected until verification finishes.")
+                .foregroundStyle(muted)
+            HStack {
+                Spacer()
+                Button("Cancel") { pending = nil }.keyboardShortcut(.cancelAction)
+                Button(review ? "Skip Links & Copy" : "Copy") {
+                    pending = nil
+                    if review && rememberSkip { skipWithoutAsking = true }
+                    transfer(to: target)
+                }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(accent)
+                    .disabled(selected != target.id || !ready)
+            }.controlSize(.large)
+        }.padding(24).frame(width: 490).fixedSize(horizontal: false, vertical: true)
     }
 
     private var header: some View {
@@ -155,6 +214,8 @@ private struct TransferView: View {
                     Text("If a name already exists, the transfer stops before copying. Portage never replaces files or merges folders.")
                     Text("If macOS asks, allow removable volumes and authorize authopen for the selected drive. Keep it connected while Portage copies and verifies the files.")
                     Text("Only file contents and folders are copied. Links, Mac permissions, tags and resource forks aren’t transferred.")
+                    Toggle("Skip symbolic links without asking", isOn: $skipWithoutAsking)
+                        .toggleStyle(.checkbox)
                     Text("Portage \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")  ·  NTFS-3G 2026.12.17  ·  GPL v2+")
                         .font(.caption).foregroundStyle(muted)
                 }.padding(20).frame(width: 336).fixedSize(horizontal: false, vertical: true)
@@ -321,7 +382,7 @@ private struct TransferView: View {
                 Text(summary.isEmpty ? "Calculating size…" : summary).foregroundStyle(muted).monospacedDigit()
             }
             Spacer()
-            Button { pending = drive } label: {
+            Button { rememberSkip = false; pending = drive } label: {
                 HStack(spacing: 9) {
                     Text("Copy to Drive").fontWeight(.semibold)
                     Image(systemName: "arrow.right").fontWeight(.semibold)
@@ -362,10 +423,15 @@ private struct TransferView: View {
                 .font(.system(size: 70)).foregroundStyle(ink)
             Text("Copy complete").font(.title.bold())
             Text(resultText).foregroundStyle(muted)
+            if !skippedLinks.isEmpty {
+                Button { showReport = true } label: {
+                    Label(linkCount(skippedLinks.count) + " skipped · View list", systemImage: "link")
+                }.buttonStyle(.link)
+            }
             Label(location.pathComponents.dropFirst(2).joined(separator: "  ›  "), systemImage: "folder.fill")
                 .lineLimit(2).truncationMode(.middle).padding(.vertical, 12).help(location.path)
             HStack {
-                Button("New Transfer") { result = nil; copiedItems = [] }.keyboardShortcut("n")
+                Button("New Transfer") { result = nil; copiedItems = []; skippedLinks = [] }.keyboardShortcut("n")
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(copiedItems) }
                     .buttonStyle(.borderedProminent).tint(accent).keyboardShortcut(.defaultAction)
             }.controlSize(.large)
@@ -404,15 +470,19 @@ private struct TransferView: View {
     private func summarize(_ selection: [URL]) async {
         summary = ""
         sourceError = nil
+        previewNames = []
+        previewLinks = []
         guard !selection.isEmpty else { return }
         let worker = Task.detached(priority: .utility) {
             let plan = try Plan(sources: selection, folder: nil)
-            return (files: plan.files, bytes: plan.bytes)
+            return (files: plan.files, bytes: plan.bytes, names: plan.topLevelNames, links: plan.skippedLinks)
         }
         do {
             let plan = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
             guard !Task.isCancelled else { return }
-            let count = plan.files == 0 ? "Empty folders" : plan.files == 1 ? "1 file" : "\(plan.files) files"
+            previewLinks = plan.links
+            previewNames = plan.names
+            let count = plan.files == 0 ? "Folders only" : plan.files == 1 ? "1 file" : "\(plan.files) files"
             summary = plan.files == 0 ? count : "\(count)  ·  \(Self.size(plan.bytes))"
         } catch {
             if !Task.isCancelled { sourceError = error.localizedDescription }
@@ -422,6 +492,7 @@ private struct TransferView: View {
     private func choose() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
+        panel.resolvesAliases = false
         panel.allowsMultipleSelection = true
         panel.prompt = "Add"
         if panel.runModal() == .OK { add(panel.urls) }
@@ -452,33 +523,37 @@ private struct TransferView: View {
     private func transfer(to target: Drive) {
         guard target.id == selected else { problem = "The drive changed. Choose a destination again."; return }
         let urls = sources, name = newFolder, destination = parent
+        let approvedLinks = previewLinks
         progress = .init(stage: "Preparing files")
         AppDelegate.transferring = true
         let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled],
                                                               reason: "Copying files to NTFS")
         DispatchQueue.global(qos: .userInitiated).async {
-            let outcome = Result { () -> (URL, Int) in
+            let outcome = Result { () -> (URL, Int, [String], [String]) in
                 let plan = try Plan(sources: urls, folder: name, destination: destination, excluding: target.mount)
+                guard plan.skippedLinks == approvedLinks else {
+                    throw Problem("The symbolic links changed. Review the selection and try again.")
+                }
                 let location = try target.transfer(plan) { step in
                     DispatchQueue.main.async { progress = step }
                 }
-                return (location, plan.files)
+                return (location, plan.files, plan.topLevelNames, plan.skippedLinks)
             }
             DispatchQueue.main.async {
                 ProcessInfo.processInfo.endActivity(activity)
                 AppDelegate.transferring = false
                 progress = nil
                 do {
-                    let (location, count) = try outcome.get()
+                    let (location, count, names, links) = try outcome.get()
                     result = location
-                    copiedItems = name == nil ? urls.map {
-                        location.appendingPathComponent($0.lastPathComponent.precomposedStringWithCanonicalMapping,
-                                                        isDirectory: $0.hasDirectoryPath)
+                    skippedLinks = links
+                    copiedItems = name == nil ? names.map {
+                        location.appendingPathComponent($0, isDirectory: false)
                     } : [location]
                     resultText = count == 0 ? "Folders copied" : "\(count) \(count == 1 ? "file" : "files") verified"
                     sources.removeAll()
                     folder = defaultFolder()
-                } catch { problem = error.localizedDescription }
+                } catch { problem = error.localizedDescription; rescanID += 1 }
                 refresh()
             }
         }

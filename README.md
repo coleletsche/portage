@@ -48,11 +48,19 @@ The build produces a locally signed app in the project folder. Write access is l
 4. Click **Copy to Drive** and confirm the path. Allow removable-volume access and authorize macOS’s `authopen` utility if prompted. The drive briefly disappears from Finder. Keep it connected.
 5. Wait for **Copy complete**. Use **Show in Finder** to inspect the result or **⌘N** to start another transfer. Eject the drive in Finder before disconnecting.
 
+### Symbolic links
+
+Portage skips symbolic links without following their targets. If your selection contains links, review their paths in the confirmation dialog and choose **Skip Links & Copy** or **Cancel**. A selection made entirely of links leaves the drive untouched.
+
+Select **Remember my choice** to skip links automatically on future transfers. You’ll still confirm the destination. To restore the link prompt, click **?** and turn off **Skip symbolic links without asking**.
+
+After a transfer, click **View list** next to the skipped count to see the full source paths. Only the preference is saved. A copied Python `.venv` may be incomplete, so recreate it from your project’s dependencies before use.
+
 ### What gets checked
 
 - **Before writing** Portage checks the volume, available space, destination path and incoming names. A name conflict stops the batch. Portage never merges folders or overwrites existing files.
 - **During verification** Portage reopens NTFS read-only and compares each file’s SHA-256 digest with the data copied from your Mac. Progress includes both passes. Read-back verification cannot guarantee durability after a hardware failure.
-- **What transfers** File contents and folder structure, including empty folders and hidden files. Links and special files are rejected. Mac tags, permissions, dates, extended attributes and resource forks are omitted. New files use permissive NTFS permissions.
+- **What transfers** File contents and folder structure, including empty folders and hidden files. Symbolic links are skipped. Other special files still block the transfer. Mac tags, permissions, dates, extended attributes and resource forks are omitted. New files use permissive NTFS permissions.
 
 ## Troubleshooting
 

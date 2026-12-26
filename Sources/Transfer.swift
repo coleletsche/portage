@@ -23,11 +23,8 @@ struct Plan {
     private(set) var files = 0
     let destination: Destination
     let folder: String?
-    let topLevelNames: [String]
-
-    static func names(sources: [URL], folder: String?) -> [String] {
-        (folder.map { [$0] } ?? sources.map(\.lastPathComponent)).map { $0.precomposedStringWithCanonicalMapping }
-    }
+    private(set) var topLevelNames = [String]()
+    private(set) var skippedLinks = [String]()
 
     func outputURL(on mount: URL) -> URL {
         let parent = destination.url(on: mount)
@@ -49,7 +46,6 @@ struct Plan {
     init(sources: [URL], folder: String?, destination: Destination = .root, excluding mount: URL? = nil) throws {
         self.destination = destination
         self.folder = folder?.precomposedStringWithCanonicalMapping
-        topLevelNames = Self.names(sources: sources, folder: folder)
         guard !sources.isEmpty else { throw Problem("Add files or folders first.") }
         var parent = destination.path
         if let name = self.folder {
@@ -59,13 +55,27 @@ struct Plan {
             entries.append(root)
             parent = root.path
         }
+        let initialCount = entries.count
         try append(sources, to: parent, excluding: mount?.resolvingSymlinksInPath().path)
+        guard entries.count > initialCount else {
+            throw Problem("Only symbolic links selected. Add a regular file or folder to copy.")
+        }
+        let directory = destination.path
+        topLevelNames = entries.lazy.filter { $0.parent == directory }.map(\.name)
+        skippedLinks.sort()
     }
 
     private mutating func append(_ urls: [URL], to parent: String, excluding mount: String?) throws {
         var seen = Set<String>()
         for url in urls {
             try Task.checkCancellation()
+            // Inspect the directory entry before resolving paths or validating
+            // NTFS names. A link can be dangling, cyclic or outside the selection.
+            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+            if attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                skippedLinks.append(url.path)
+                continue
+            }
             let name = url.lastPathComponent.precomposedStringWithCanonicalMapping
             try Self.validate(name)
             guard seen.insert(name.uppercased()).inserted else {
@@ -75,7 +85,6 @@ struct Plan {
             if let mount, path == mount || path.hasPrefix(mount + "/") {
                 throw Problem("Remove “\(name)” from the queue. It is on the destination drive.")
             }
-            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
             switch attrs[.type] as? FileAttributeType {
             case .typeDirectory:
                 let dir = Entry(source: nil, parent: parent, name: name, size: 0, modified: nil)
@@ -94,7 +103,7 @@ struct Plan {
                 bytes += size
                 files += 1
             default:
-                throw Problem("“\(url.path)” is a link or special file. Choose regular files and folders.")
+                throw Problem("“\(url.path)” is a special file. Choose regular files and folders.")
             }
         }
     }
